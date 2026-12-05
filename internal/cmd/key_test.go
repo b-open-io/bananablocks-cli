@@ -1962,10 +1962,30 @@ func TestUpgradeTestnetFlagRefused(t *testing.T) {
 	}
 }
 
+// setFundingDefault points the testnet fallback (fundingDefaultHost, normally
+// the const defaultHost) at a fake server for the test.
+func setFundingDefault(t *testing.T, h string) {
+	t.Helper()
+	old := fundingDefaultHost
+	t.Cleanup(func() { fundingDefaultHost = old })
+	fundingDefaultHost = h
+}
+
 // Against a testnet host the funding UTXOs come from the mainnet funding
 // host, for the wallet's mainnet address and without the API key; the proof
-// still goes to the serving host.
+// still goes to the serving host. Two routes reach the funding host: an
+// explicit --funding-host, and testnet detection (--chain test) falling back
+// to the default mainnet host with --funding-host unset.
 func TestUpgradeTestnetHostFundsFromMainnet(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		override bool
+	}{{"explicit --funding-host", true}, {"detected testnet, default host", false}} {
+		t.Run(tc.name, func(t *testing.T) { testUpgradeTestnetHostFundsFromMainnet(t, tc.override) })
+	}
+}
+
+func testUpgradeTestnetHostFundsFromMainnet(t *testing.T, override bool) {
 	useTempStore(t)
 	builds := countBuilds(t)
 	serving := &fakeUpgradeServer{t: t, ch: testChallenge("ch-tn-host")}
@@ -1973,7 +1993,13 @@ func TestUpgradeTestnetHostFundsFromMainnet(t *testing.T) {
 	srv := serving.start()
 	funding := &fakeUpgradeServer{t: t, ch: testChallenge("unused")}
 	fsrv := funding.start()
-	setChainAndFunding(t, "test", fsrv.URL)
+	if override {
+		setChainAndFunding(t, "test", fsrv.URL)
+		setFundingDefault(t, "http://127.0.0.1:1") // must not be used
+	} else {
+		setChainAndFunding(t, "test", "")
+		setFundingDefault(t, fsrv.URL)
+	}
 
 	if _, _, err := runUpgrade(t, context.Background(), srv.URL, time.Minute); err != nil {
 		t.Fatalf("upgrade against a testnet host: %v", err)
@@ -2030,7 +2056,10 @@ func runPayChallenge(t *testing.T, srvURL string, ch *x402.Challenge) (string, e
 
 // The inline 402 payment (payChallenge) funds from the mainnet funding host
 // too: the UTXO read skips the testnet serving host and carries no API key,
-// while the proof still goes to the serving host.
+// while the proof still goes to the serving host. --funding-host is registered
+// on `bb key upgrade` only, so the inline path's real route is testnet
+// detection (--chain test) falling back to the default mainnet host: leave
+// upgradeFunding empty and point that fallback at the fake funding server.
 func TestPayChallengeTestnetHostFundsFromMainnet(t *testing.T) {
 	useTempStore(t)
 	builds := countBuilds(t)
@@ -2039,7 +2068,8 @@ func TestPayChallengeTestnetHostFundsFromMainnet(t *testing.T) {
 	srv := serving.start()
 	funding := &fakeUpgradeServer{t: t, ch: testChallenge("unused")}
 	fsrv := funding.start()
-	setChainAndFunding(t, "test", fsrv.URL)
+	setChainAndFunding(t, "test", "")
+	setFundingDefault(t, fsrv.URL)
 
 	if out, err := runPayChallenge(t, srv.URL, serving.ch); err != nil {
 		t.Fatalf("inline payment against a testnet host: %v\n%s", err, out)

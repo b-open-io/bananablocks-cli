@@ -971,6 +971,11 @@ var errDeclined = errors.New("declined")
 
 var errTestnetPayment = errors.New("--testnet is not supported: x402 payments must be mainnet BSV on every node, testnet nodes included — tiers are account-wide and a testnet payment is never credited; fund the key's mainnet address instead")
 
+// fundingDefaultHost is the mainnet host funding UTXOs are read from when the
+// serving host is a testnet node and --funding-host is unset. A var only so
+// tests can point the detection-and-fallback route at a fake server.
+var fundingDefaultHost = defaultHost
+
 // servingTestnet reports whether host is a testnet node: --chain names a
 // network other than main, or the host is named test.*.
 func servingTestnet(host string) bool {
@@ -993,7 +998,7 @@ func fundingClient(c *api.Client) (*api.Client, error) {
 	case upgradeFunding != "":
 		h = normalizeHost(upgradeFunding)
 	case servingTestnet(c.BaseURL):
-		h = defaultHost
+		h = fundingDefaultHost
 	default:
 		return c, nil
 	}

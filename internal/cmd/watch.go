@@ -73,7 +73,8 @@ set. Interrupt (Ctrl-C) to stop.`,
 				return nil // interrupted
 			}
 			var rejected *channelRejectedError
-			if watchNoReconnect || errors.As(err, &rejected) {
+			var originRejected *originRejectedError
+			if watchNoReconnect || errors.As(err, &rejected) || errors.As(err, &originRejected) {
 				return err
 			}
 			// A connection that stayed up long enough to be healthy resets the
@@ -154,10 +155,14 @@ func streamOnce(cmd *cobra.Command, wsURL string, channels []string) (time.Durat
 	ctx := cmd.Context()
 	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
 	// The server's CheckOrigin rejects origin-less upgrades (non-browser
-	// clients must declare themselves); the host's own origin is allowlisted.
-	hdr := http.Header{"Origin": {host()}}
-	conn, _, err := dialer.DialContext(ctx, wsURL, hdr)
+	// clients must declare themselves) and accepts only a fixed allowlist of
+	// bananablocks.com origins, whatever host serves it; see wsOrigin.
+	hdr := http.Header{"Origin": {wsOrigin(host())}}
+	conn, resp, err := dialer.DialContext(ctx, wsURL, hdr)
 	if err != nil {
+		if errors.Is(err, websocket.ErrBadHandshake) && resp != nil && resp.StatusCode == http.StatusForbidden {
+			return 0, &originRejectedError{}
+		}
 		return 0, err
 	}
 	defer conn.Close()
@@ -221,6 +226,37 @@ func streamOnce(cmd *cobra.Command, wsURL string, channels []string) (time.Durat
 		}
 		fmt.Fprintln(cmd.OutOrStdout(), string(msg))
 	}
+}
+
+// wsAllowedOrigins mirrors the server's fixed WebSocket CheckOrigin
+// allowlist. It does not follow the host serving the hub: a testnet node or a
+// self-hosted instance at http://<ip>:8080 accepts these origins too, and
+// rejects its own.
+var wsAllowedOrigins = map[string]bool{
+	"https://bananablocks.com":      true,
+	"https://www.bananablocks.com":  true,
+	"https://dev.bananablocks.com":  true,
+	"https://test.bananablocks.com": true,
+}
+
+// wsOrigin picks the Origin to send for host: the host's own origin when the
+// server allowlists it, otherwise https://bananablocks.com, which every
+// deployment accepts.
+func wsOrigin(h string) string {
+	if u, err := url.Parse(h); err == nil && u.Scheme != "" && u.Host != "" {
+		if o := strings.ToLower(u.Scheme + "://" + u.Host); wsAllowedOrigins[o] {
+			return o
+		}
+	}
+	return defaultHost
+}
+
+// originRejectedError is a 403 on the WebSocket handshake: the server refused
+// the Origin. Reconnecting sends the same Origin, so the watch loop exits.
+type originRejectedError struct{}
+
+func (e *originRejectedError) Error() string {
+	return "server rejected the WebSocket Origin (403); see /api/docs#websocket"
 }
 
 // channelRejectedError is the server refusing a subscribe channel's name.

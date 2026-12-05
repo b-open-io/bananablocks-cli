@@ -186,7 +186,7 @@ func TestVerifyBEEFWithHeaders(t *testing.T) {
 }
 
 // TestVerifyTSCWithHeaders confirms the TSC path resolves the block height from
-// the API, confirms the root against the header service, and short-circuits an
+// the API (the hash-target proof, then the block), confirms the root against the header service, and short-circuits an
 // internally inconsistent proof (target != computed root) without any network
 // call.
 func TestVerifyTSCWithHeaders(t *testing.T) {
@@ -194,8 +194,15 @@ func TestVerifyTSCWithHeaders(t *testing.T) {
 	proof := &TSCProof{Index: 1, Nodes: []string{"b1fea52486ce0c62bb442b530a3f0132b826c74e473d1f2c220bfa78111c5082"}}
 	root := "7dac2c5666815c17a3b36427de37bb9d2e2c5ccec3f8633eb91a4205cb4c10ff"
 
-	txSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
-		json.NewEncoder(rw).Encode(map[string]any{"block_hash": "0000block170", "block_height": 170})
+	txSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/tx/" + txid + "/proof":
+			json.NewEncoder(rw).Encode(map[string]any{"index": 1, "targetType": "hash", "target": "0000block170", "nodes": proof.Nodes})
+		case "/api/v1/block/0000block170":
+			json.NewEncoder(rw).Encode(map[string]any{"hash": "0000block170", "height": 170})
+		default:
+			http.NotFound(rw, r)
+		}
 	}))
 	t.Cleanup(txSrv.Close)
 	c := &api.Client{BaseURL: txSrv.URL, HTTP: txSrv.Client()}

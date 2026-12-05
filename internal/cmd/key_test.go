@@ -121,7 +121,7 @@ func newX402Server(t *testing.T, wallet *x402.Wallet, ch *x402.Challenge) *httpt
 // TestUpgradeFlow drives challenge fetch → payment build → proof submit
 // against a mock server speaking the parent repo's exact wire contract.
 func TestUpgradeFlow(t *testing.T) {
-	wallet, err := x402.NewWallet(testWIF, true)
+	wallet, err := x402.NewWallet(testWIF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,6 +211,7 @@ func TestUpgradeErrorMapping(t *testing.T) {
 		{http.StatusConflict, "payment request closed: a payment to it was refused and is recorded for a refund or a manual credit; request a new one", "can never settle"},
 		{http.StatusConflict, "payment already refused and recorded for a refund or a manual credit", "can never settle"},
 		{http.StatusGone, "challenge expired; request a new one", "refund"},
+		{http.StatusGone, "challenge is not a mainnet payment request; only mainnet BSV buys a tier, request a new challenge", "fresh mainnet challenge"},
 		{http.StatusUnprocessableEntity, "transaction rejected by broadcast", "kept failing"},
 	}
 	for _, tc := range cases {
@@ -255,7 +256,7 @@ func TestOfferUpgradeOn402(t *testing.T) {
 // TestPayChallengeSettlesInline drives the rate-limit offer's inline payment
 // (confirm → build → proof submit) against the mock x402 server.
 func TestPayChallengeSettlesInline(t *testing.T) {
-	wallet, err := x402.NewWallet(testWIF, true)
+	wallet, err := x402.NewWallet(testWIF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,6 +472,9 @@ type fakeUpgradeServer struct {
 
 	proofs           []string
 	challengeFetches int
+	utxoPaths        []string // path of each UTXO fetch
+	utxoAuth         []string // Authorization header of each UTXO fetch
+	utxoStatus       int      // non-zero: answer UTXO fetches with this status
 	onProof          func(proof string)
 }
 
@@ -492,6 +496,14 @@ func (f *fakeUpgradeServer) start() *httptest.Server {
 		defer f.mu.Unlock()
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/utxos"):
+			f.utxoPaths = append(f.utxoPaths, r.URL.Path)
+			f.utxoAuth = append(f.utxoAuth, r.Header.Get("Authorization"))
+			if f.utxoStatus != 0 {
+				rw.Header().Set("Content-Type", "application/json")
+				rw.WriteHeader(f.utxoStatus)
+				io.WriteString(rw, `{"error":"invalid address"}`)
+				return
+			}
 			json.NewEncoder(rw).Encode([]map[string]any{
 				{"txid": strings.Repeat("44", 32), "vout": 0, "value": int64(100000), "script_type": "p2pkh"},
 			})
@@ -1914,5 +1926,313 @@ func TestUpgradeLegacy410Window(t *testing.T) {
 	}
 	if _, _, err := runUpgrade(t, context.Background(), srv.URL, time.Minute); err != nil {
 		t.Fatalf("later acceptance: %v", err)
+	}
+}
+
+// --- mainnet-only x402 payments (OPL-7046) ---
+
+// setChainAndFunding sets --chain and --funding-host for one test.
+func setChainAndFunding(t *testing.T, chain, funding string) {
+	t.Helper()
+	oldChain, oldFunding, oldTestnet := flagChain, upgradeFunding, upgradeTestnet
+	t.Cleanup(func() { flagChain, upgradeFunding, upgradeTestnet = oldChain, oldFunding, oldTestnet })
+	flagChain, upgradeFunding = chain, funding
+}
+
+// --testnet once built a testnet payment no node credits: it must fail before
+// any challenge is fetched or payment built.
+func TestUpgradeTestnetFlagRefused(t *testing.T) {
+	useTempStore(t)
+	builds := countBuilds(t)
+	setChainAndFunding(t, "main", "")
+	upgradeTestnet = true
+	f := &fakeUpgradeServer{t: t, ch: testChallenge("ch-tn-flag")}
+	f.setReplies(proofReply{status: http.StatusOK})
+	srv := f.start()
+	_, _, err := runUpgrade(t, context.Background(), srv.URL, time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "must be mainnet BSV on every node") {
+		t.Fatalf("--testnet: want the mainnet-only refusal, got %v", err)
+	}
+	proofs, fetches := f.snapshot()
+	if len(proofs) != 0 || fetches != 0 || *builds != 0 {
+		t.Fatalf("--testnet must stop before the challenge: %d proofs, %d fetches, %d builds", len(proofs), fetches, *builds)
+	}
+	if fl := keyUpgradeCmd.Flags().Lookup("testnet"); fl == nil || !fl.Hidden {
+		t.Fatal("--testnet must stay registered (to explain the refusal) but hidden")
+	}
+}
+
+// setFundingDefault points the testnet fallback (fundingDefaultHost, normally
+// the const defaultHost) at a fake server for the test.
+func setFundingDefault(t *testing.T, h string) {
+	t.Helper()
+	old := fundingDefaultHost
+	t.Cleanup(func() { fundingDefaultHost = old })
+	fundingDefaultHost = h
+}
+
+// Against a testnet host the funding UTXOs come from the mainnet funding
+// host, for the wallet's mainnet address and without the API key; the proof
+// still goes to the serving host. Two routes reach the funding host: an
+// explicit --funding-host, and testnet detection (--chain test) falling back
+// to the default mainnet host with --funding-host unset.
+func TestUpgradeTestnetHostFundsFromMainnet(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		override bool
+	}{{"explicit --funding-host", true}, {"detected testnet, default host", false}} {
+		t.Run(tc.name, func(t *testing.T) { testUpgradeTestnetHostFundsFromMainnet(t, tc.override) })
+	}
+}
+
+func testUpgradeTestnetHostFundsFromMainnet(t *testing.T, override bool) {
+	useTempStore(t)
+	builds := countBuilds(t)
+	serving := &fakeUpgradeServer{t: t, ch: testChallenge("ch-tn-host")}
+	serving.setReplies(proofReply{status: http.StatusOK})
+	srv := serving.start()
+	funding := &fakeUpgradeServer{t: t, ch: testChallenge("unused")}
+	fsrv := funding.start()
+	if override {
+		setChainAndFunding(t, "test", fsrv.URL)
+		setFundingDefault(t, "http://127.0.0.1:1") // must not be used
+	} else {
+		setChainAndFunding(t, "test", "")
+		setFundingDefault(t, fsrv.URL)
+	}
+
+	if _, _, err := runUpgrade(t, context.Background(), srv.URL, time.Minute); err != nil {
+		t.Fatalf("upgrade against a testnet host: %v", err)
+	}
+	wallet, err := x402.NewWallet(testWIF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(wallet.Address, "1") {
+		t.Fatalf("funding address %s is not a mainnet address", wallet.Address)
+	}
+	serving.mu.Lock()
+	servingUTXOs := len(serving.utxoPaths)
+	proofs := len(serving.proofs)
+	serving.mu.Unlock()
+	funding.mu.Lock()
+	paths, auth := append([]string(nil), funding.utxoPaths...), append([]string(nil), funding.utxoAuth...)
+	funding.mu.Unlock()
+	if servingUTXOs != 0 {
+		t.Fatalf("the testnet host was asked for funding UTXOs %d times", servingUTXOs)
+	}
+	if len(paths) == 0 || paths[0] != "/api/v1/address/"+wallet.Address+"/utxos" {
+		t.Fatalf("funding UTXOs not read from the funding host for %s: %v", wallet.Address, paths)
+	}
+	for _, a := range auth {
+		if a != "" {
+			t.Fatalf("the API key was sent to the funding host: %q", a)
+		}
+	}
+	if proofs != 1 || *builds != 1 {
+		t.Fatalf("want one payment built and its proof sent to the serving host: %d proofs, %d builds", proofs, *builds)
+	}
+}
+
+// runPayChallenge answers "y" to the inline offer and pays ch against srvURL.
+func runPayChallenge(t *testing.T, srvURL string, ch *x402.Challenge) (string, error) {
+	t.Helper()
+	oldHost, oldKey, oldWait := flagHost, flagAPIKey, upgradeWait
+	t.Cleanup(func() { flagHost, flagAPIKey, upgradeWait = oldHost, oldKey, oldWait })
+	flagHost, flagAPIKey, upgradeWait = srvURL, "bb_live_test", time.Minute
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.WriteString("y\n")
+	w.Close()
+	oldStdin := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() { os.Stdin = oldStdin })
+	var buf bytes.Buffer
+	err = payChallenge(context.Background(), &buf, testWIF, ch)
+	return buf.String(), err
+}
+
+// The inline 402 payment (payChallenge) funds from the mainnet funding host
+// too: the UTXO read skips the testnet serving host and carries no API key,
+// while the proof still goes to the serving host. --funding-host is registered
+// on `bb key upgrade` only, so the inline path's real route is testnet
+// detection (--chain test) falling back to the default mainnet host: leave
+// upgradeFunding empty and point that fallback at the fake funding server.
+func TestPayChallengeTestnetHostFundsFromMainnet(t *testing.T) {
+	useTempStore(t)
+	builds := countBuilds(t)
+	serving := &fakeUpgradeServer{t: t, ch: testChallenge("ch-inline-tn")}
+	serving.setReplies(proofReply{status: http.StatusOK})
+	srv := serving.start()
+	funding := &fakeUpgradeServer{t: t, ch: testChallenge("unused")}
+	fsrv := funding.start()
+	setChainAndFunding(t, "test", "")
+	setFundingDefault(t, fsrv.URL)
+
+	if out, err := runPayChallenge(t, srv.URL, serving.ch); err != nil {
+		t.Fatalf("inline payment against a testnet host: %v\n%s", err, out)
+	}
+	wallet, err := x402.NewWallet(testWIF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serving.mu.Lock()
+	servingUTXOs, proofs := len(serving.utxoPaths), len(serving.proofs)
+	serving.mu.Unlock()
+	funding.mu.Lock()
+	paths, auth := append([]string(nil), funding.utxoPaths...), append([]string(nil), funding.utxoAuth...)
+	fundingProofs := len(funding.proofs)
+	funding.mu.Unlock()
+	if servingUTXOs != 0 {
+		t.Fatalf("the testnet host was asked for funding UTXOs %d times", servingUTXOs)
+	}
+	if len(paths) == 0 || paths[0] != "/api/v1/address/"+wallet.Address+"/utxos" {
+		t.Fatalf("funding UTXOs not read from the funding host for %s: %v", wallet.Address, paths)
+	}
+	for _, a := range auth {
+		if a != "" {
+			t.Fatalf("the API key was sent to the funding host: %q", a)
+		}
+	}
+	if proofs != 1 || fundingProofs != 0 || *builds != 1 {
+		t.Fatalf("want one payment built and its proof sent to the serving host only: %d serving proofs, %d funding proofs, %d builds", proofs, fundingProofs, *builds)
+	}
+}
+
+// A serving host bb did not recognize as testnet that answers 400 to the
+// funding UTXO read gets a hint. `bb key upgrade` may name its own
+// --funding-host; the inline path runs under any command, which does not
+// accept --funding-host, so it must name `bb key upgrade` instead.
+func TestFundingHintWording(t *testing.T) {
+	t.Run("key upgrade", func(t *testing.T) {
+		useTempStore(t)
+		setChainAndFunding(t, "main", "")
+		f := &fakeUpgradeServer{t: t, ch: testChallenge("ch-hint-cmd"), utxoStatus: http.StatusBadRequest}
+		f.setReplies(proofReply{status: http.StatusOK})
+		srv := f.start()
+		_, _, err := runUpgrade(t, context.Background(), srv.URL, time.Minute)
+		if err == nil {
+			t.Fatal("want the funding 400 to fail the upgrade")
+		}
+		msg := err.Error()
+		for _, want := range []string{"payment is mainnet BSV", "if " + srv.URL + " is a testnet node", "--chain test", "--funding-host with a mainnet host"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("hint missing %q: %s", want, msg)
+			}
+		}
+	})
+	t.Run("inline", func(t *testing.T) {
+		useTempStore(t)
+		setChainAndFunding(t, "main", "")
+		f := &fakeUpgradeServer{t: t, ch: testChallenge("ch-hint-inline"), utxoStatus: http.StatusBadRequest}
+		f.setReplies(proofReply{status: http.StatusOK})
+		srv := f.start()
+		_, err := runPayChallenge(t, srv.URL, f.ch)
+		if err == nil {
+			t.Fatal("want the funding 400 to fail the inline payment")
+		}
+		msg := err.Error()
+		for _, want := range []string{"payment is mainnet BSV", "if " + srv.URL + " is a testnet node", "--chain test", "`bb key upgrade --funding-host <mainnet host>`"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("hint missing %q: %s", want, msg)
+			}
+		}
+		if strings.Contains(msg, "--funding-host with a mainnet host") {
+			t.Fatalf("the inline hint must not tell the user to add a bare --funding-host to their command: %s", msg)
+		}
+	})
+}
+
+// fundingClient picks the serving host on mainnet and the default mainnet
+// host for a testnet one, whether --chain or the host name says so.
+func TestFundingClient(t *testing.T) {
+	serving := &api.Client{BaseURL: "https://bananablocks.com", APIKey: "bb_live_x"}
+	cases := []struct {
+		name, chain, host, funding, want string
+	}{
+		{"mainnet host", "main", "https://m.example", "", "https://m.example"},
+		{"chain test", "test", "http://192.168.6.105:8080", "", defaultHost},
+		{"test host name", "main", "https://test.bananablocks.com", "", defaultHost},
+		{"explicit funding host", "test", "https://test.bananablocks.com", "mainnet.example", "https://mainnet.example"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setChainAndFunding(t, tc.chain, tc.funding)
+			c := *serving
+			c.BaseURL = tc.host
+			got, err := fundingClient(&c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.BaseURL != tc.want {
+				t.Fatalf("funding host %q, want %q", got.BaseURL, tc.want)
+			}
+			if got != &c && got.APIKey != "" {
+				t.Fatal("a separate funding host must not receive the API key")
+			}
+		})
+	}
+	setChainAndFunding(t, "test", "ftp://x")
+	if _, err := fundingClient(serving); err == nil {
+		t.Fatal("a non-http --funding-host must be rejected")
+	}
+}
+
+func TestUpgradeHelpSaysMainnetOnly(t *testing.T) {
+	long := strings.Join(strings.Fields(keyUpgradeCmd.Long), " ")
+	for _, want := range []string{
+		"Payment is always mainnet BSV, even when --host is a testnet node",
+		"the server never credits a testnet payment",
+		"The funding key's mainnet address must hold the coins.",
+	} {
+		if !strings.Contains(long, want) {
+			t.Errorf("bb key upgrade --help is missing %q", want)
+		}
+	}
+}
+
+// A 410 "challenge is not a mainnet payment request" can never settle, even
+// inside the expired-challenge settlement window: the proof is closed, the
+// error does not promise a late settlement, and the next run pays a fresh
+// challenge instead of resuming it.
+func TestUpgradeNotMainnet410IsFinal(t *testing.T) {
+	store := useTempStore(t)
+	fakeClock(t)
+	builds := countBuilds(t)
+	setChainAndFunding(t, "main", "")
+	f := &fakeUpgradeServer{t: t, ch: testChallenge("ch-nm-fresh")}
+	f.setReplies(
+		proofReply{status: http.StatusGone, body: `{"error":"challenge is not a mainnet payment request; only mainnet BSV buys a tier, request a new challenge"}`},
+		proofReply{status: http.StatusOK},
+	)
+	srv := f.start()
+	exp := nowFn().Add(-time.Hour) // expired, but well within the day-long grace
+	if err := store.Put(x402.PendingUpgrade{
+		KeyFingerprint: x402.KeyFingerprint(srv.URL, "bb_live_test"), Host: srv.URL, ChallengeID: "ch-nm-1",
+		Tier: "pro", Txid: "aa" + strings.Repeat("0", 62), Proof: "saved-proof", PayURL: x402.UpgradePath,
+		CreatedAt: exp.Add(-time.Minute), ExpiresAt: exp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := runUpgrade(t, context.Background(), srv.URL, time.Minute)
+	if err == nil || strings.Contains(err.Error(), "can still settle") || !strings.Contains(err.Error(), "not a mainnet payment request") {
+		t.Fatalf("not-mainnet 410: %v", err)
+	}
+	if left := savedFor(t, store, srv.URL); len(left) != 0 {
+		t.Fatalf("a not-mainnet 410 must close the proof, still open: %+v", left)
+	}
+	closed, err := store.ForChallenge("ch-nm-1")
+	if err != nil || len(closed) != 1 || !closed[0].Closed() {
+		t.Fatalf("the challenge must stay recorded as closed: %+v, %v", closed, err)
+	}
+	if _, _, err := runUpgrade(t, context.Background(), srv.URL, time.Minute); err != nil {
+		t.Fatalf("next run: %v", err)
+	}
+	proofs, fetches := f.snapshot()
+	if len(proofs) != 2 || proofs[1] == "saved-proof" || fetches != 1 || *builds != 1 {
+		t.Fatalf("the next run must pay a fresh challenge, not resume the closed proof: proofs %d (second resumed: %v), %d fetches, %d builds",
+			len(proofs), len(proofs) == 2 && proofs[1] == "saved-proof", fetches, *builds)
 	}
 }

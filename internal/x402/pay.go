@@ -65,13 +65,15 @@ type Wallet struct {
 	lockHex string
 }
 
-// NewWallet derives the P2PKH wallet for a WIF private key.
-func NewWallet(wif string, mainnet bool) (*Wallet, error) {
+// NewWallet derives the mainnet P2PKH wallet for a WIF private key. There is
+// no testnet variant: every node, testnet ones included, credits only mainnet
+// BSV for an x402 payment.
+func NewWallet(wif string) (*Wallet, error) {
 	priv, err := ec.PrivateKeyFromWif(wif)
 	if err != nil {
 		return nil, fmt.Errorf("invalid WIF: %w", err)
 	}
-	addr, err := script.NewAddressFromPublicKey(priv.PubKey(), mainnet)
+	addr, err := script.NewAddressFromPublicKey(priv.PubKey(), true)
 	if err != nil {
 		return nil, err
 	}
@@ -95,13 +97,15 @@ func fundingTarget(amount int64, nIn int, feeRate uint64) int64 {
 	return amount + fee
 }
 
-// BuildPayment fetches UTXOs for the wallet's address, selects enough to
-// cover the challenge amount plus fees, and returns a signed transaction
-// paying the challenge's locking script with change back to the wallet.
+// BuildPayment fetches UTXOs for the wallet's address from funding (a mainnet
+// host: the payment is mainnet BSV even when the challenge came from a testnet
+// node), selects enough to cover the challenge amount plus fees, and returns a
+// signed transaction paying the challenge's locking script with change back to
+// the wallet.
 //
 // The returned transaction is NOT broadcast: the server broadcasts it via ARC
 // when the proof is submitted.
-func (w *Wallet) BuildPayment(ctx context.Context, c *api.Client, ch *Challenge, feeRate uint64) (*transaction.Transaction, error) {
+func (w *Wallet) BuildPayment(ctx context.Context, funding *api.Client, ch *Challenge, feeRate uint64) (*transaction.Transaction, error) {
 	if ch.AmountSats <= 0 {
 		return nil, fmt.Errorf("challenge amount %d is not payable", ch.AmountSats)
 	}
@@ -140,7 +144,7 @@ func (w *Wallet) BuildPayment(ctx context.Context, c *api.Client, ch *Challenge,
 	for page := 0; page < 10 && total < fundingTarget(ch.AmountSats, selected, feeRate); page++ {
 		q := url.Values{"page": {strconv.Itoa(page)}, "limit": {"100"}, "p2pkh_only": {"true"}}
 		var utxos []utxo
-		if err := c.GetJSON(ctx, "/api/v1/address/"+url.PathEscape(w.Address)+"/utxos", q, &utxos); err != nil {
+		if err := funding.GetJSON(ctx, "/api/v1/address/"+url.PathEscape(w.Address)+"/utxos", q, &utxos); err != nil {
 			return nil, fmt.Errorf("fetching UTXOs for %s: %w", w.Address, err)
 		}
 		if len(utxos) == 0 {

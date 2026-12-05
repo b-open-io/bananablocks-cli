@@ -168,3 +168,52 @@ func TestBinErrHint(t *testing.T) {
 		t.Fatalf("404 changed: %v", got)
 	}
 }
+
+// The server never serves /bin past 256 MiB, so an over-long (here chunked,
+// no Content-Length) body is a hostile or broken host: --bin must fail, and a
+// failed -o download must leave the existing destination untouched.
+func TestTxBinCapsBody(t *testing.T) {
+	old := binMaxBytes
+	binMaxBytes = 1024
+	t.Cleanup(func() { binMaxBytes = old })
+	txid := strings.Repeat("ab", 32)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		fl := w.(http.Flusher)
+		for i := 0; i < 5; i++ { // 1025 bytes in flushed chunks
+			w.Write(bytes.Repeat([]byte{0x01}, 205))
+			fl.Flush()
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Run("to file", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "tx.bin")
+		if err := os.WriteFile(out, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := runBB(t, srv.URL, "tx", txid, "--bin", "-o", out)
+		if err == nil || !strings.Contains(err.Error(), "exceeds 1024 bytes") {
+			t.Fatalf("err = %v", err)
+		}
+		if got, _ := os.ReadFile(out); string(got) != "keep" {
+			t.Fatalf("destination changed to %d bytes", len(got))
+		}
+	})
+	t.Run("to stdout", func(t *testing.T) {
+		_, _, err := runBB(t, srv.URL, "tx", txid, "--bin")
+		if err == nil || !strings.Contains(err.Error(), "exceeds 1024 bytes") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("exactly the cap is fine", func(t *testing.T) {
+		binMaxBytes = 1025
+		out := filepath.Join(t.TempDir(), "tx.bin")
+		if _, _, err := runBB(t, srv.URL, "tx", txid, "--bin", "-o", out); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(out); len(got) != 1025 {
+			t.Fatalf("wrote %d bytes, want 1025", len(got))
+		}
+	})
+}

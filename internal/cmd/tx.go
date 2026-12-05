@@ -121,11 +121,15 @@ transaction's BEEF and verifies every BUMP in it.`,
 				return binErrHint(err)
 			}
 			defer body.Close()
+			// The server never serves more than 256 MiB here, so a longer
+			// body is a hostile or broken host: cap it with an error (not a
+			// silent EOF) so -o never renames a truncated file into place.
+			capped := &cappedReader{r: body, max: binMaxBytes}
 			if txOutFile != "" && txOutFile != "-" {
-				return saveStream(cmd, body, txOutFile, "")
+				return saveStream(cmd, capped, txOutFile, "")
 			}
 			enc := hex.NewEncoder(cmd.OutOrStdout())
-			if _, err := io.Copy(enc, body); err != nil {
+			if _, err := io.Copy(enc, capped); err != nil {
 				return err
 			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout())
@@ -240,6 +244,36 @@ func binErrHint(err error) error {
 		}
 	}
 	return err
+}
+
+// binMaxBytes is the most `tx --bin` will read: the server's 256 MiB paid
+// ceiling for /tx/{txid}/bin (OPL-6841). A var only so tests can shrink it.
+var binMaxBytes int64 = 256 << 20
+
+// cappedReader passes through at most max bytes and fails the read that
+// would go past them, so an endless or oversized body is an error rather than
+// a silently truncated success.
+type cappedReader struct {
+	r   io.Reader
+	max int64
+	n   int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.n > c.max {
+		return 0, fmt.Errorf("response exceeds %d bytes", c.max)
+	}
+	// Allow one byte past the cap so an over-long body is detected even when
+	// the cap falls exactly on a read boundary.
+	if room := c.max + 1 - c.n; int64(len(p)) > room {
+		p = p[:room]
+	}
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	if c.n > c.max {
+		return 0, fmt.Errorf("response exceeds %d bytes", c.max)
+	}
+	return n, err
 }
 
 // writePayload writes raw to --output when set; otherwise to stdout, hex-

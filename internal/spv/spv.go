@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -136,6 +137,11 @@ func VerifyTSC(ctx context.Context, c *api.Client, v RootVerifier, txid string, 
 		return nil, fmt.Errorf("the server answered block %s for block hash %s", blk.Hash, blockHash)
 	}
 	height := blk.Height
+	// The verifier takes a uint32 height: an out-of-range one would wrap and
+	// confirm at a different height than the one reported.
+	if height < 0 || int64(height) > math.MaxUint32 {
+		return nil, fmt.Errorf("the server reported an out-of-range block height %d", height)
+	}
 	confs, err := v.ConfirmRoots(ctx, []RootAtHeight{{Root: root, Height: uint32(height)}})
 	if err != nil {
 		return nil, err
@@ -144,7 +150,7 @@ func VerifyTSC(ctx context.Context, c *api.Client, v RootVerifier, txid string, 
 		return nil, fmt.Errorf("verifier returned no confirmation for the proof")
 	}
 	cr := confs[0]
-	res.BlockHeight = int(height)
+	res.BlockHeight = int(cr.Height)
 	res.BlockHash = cr.BlockHash
 	if res.BlockHash == "" {
 		res.BlockHash = blockHash

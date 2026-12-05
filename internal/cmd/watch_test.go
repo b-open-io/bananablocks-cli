@@ -37,6 +37,12 @@ func runWatch(t *testing.T, host string, args ...string) (string, error) {
 	t.Cleanup(func() { resetFlags(rootCmd) })
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
+	// cobra hands ExecuteContext's context to a subcommand only while the
+	// subcommand has none, and an earlier `watch` run in this package leaves
+	// watchCmd holding context.Background(): set the deadline on watchCmd
+	// itself so it actually bounds the loop.
+	watchCmd.SetContext(ctx)
+	t.Cleanup(func() { watchCmd.SetContext(context.Background()) })
 	var out, errb bytes.Buffer
 	rootCmd.SetOut(&out)
 	rootCmd.SetErr(&errb)

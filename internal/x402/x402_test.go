@@ -126,7 +126,7 @@ func newUTXOServer(t *testing.T, w *Wallet, values []int64) *httptest.Server {
 }
 
 func TestBuildPayment(t *testing.T) {
-	w, err := NewWallet(testWIF, true)
+	w, err := NewWallet(testWIF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestBuildPayment(t *testing.T) {
 }
 
 func TestBuildPaymentInsufficientFunds(t *testing.T) {
-	w, err := NewWallet(testWIF, true)
+	w, err := NewWallet(testWIF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestBuildPaymentInsufficientFunds(t *testing.T) {
 }
 
 func TestBuildPaymentSkipsNonP2PKH(t *testing.T) {
-	w, err := NewWallet(testWIF, true)
+	w, err := NewWallet(testWIF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestBuildPaymentSkipsNonP2PKH(t *testing.T) {
 // Ordinal / inscription) at the funding address is never selected as an input,
 // so paying a fee cannot destroy the asset.
 func TestBuildPaymentSkipsOrdinals(t *testing.T) {
-	w, err := NewWallet(testWIF, true)
+	w, err := NewWallet(testWIF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestBuildPaymentSkipsOrdinals(t *testing.T) {
 // post-Genesis) it is a valid, spendable UTXO, so folding it into the fee would
 // only waste sats.
 func TestBuildPaymentNeverEmitsZeroChange(t *testing.T) {
-	w, err := NewWallet(testWIF, true)
+	w, err := NewWallet(testWIF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +333,7 @@ func TestBuildPaymentNeverEmitsZeroChange(t *testing.T) {
 // inscription-wrapped P2PKH outputs: the default UTXO view reports them as
 // script_type "p2pkh", so only the strict p2pkh_only view may be used.
 func TestBuildPaymentRequestsBareP2PKHOnly(t *testing.T) {
-	w, err := NewWallet(testWIF, true)
+	w, err := NewWallet(testWIF)
 	if err != nil {
 		t.Fatal(err)
 	}

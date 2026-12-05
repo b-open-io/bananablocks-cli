@@ -47,7 +47,8 @@ var (
 	upgradeYes     bool
 	upgradeDryRun  bool
 	upgradeFeeRate uint64
-	upgradeTestnet bool
+	upgradeTestnet bool // hidden and refused: x402 payments are mainnet-only
+	upgradeFunding string
 	upgradeWait    time.Duration
 )
 
@@ -68,6 +69,14 @@ out of shell history and inherited environments; --wif and the BB_WIF
 environment variable also work but are less safe. When more than one is set,
 --wif-file wins, then --wif, then BB_WIF. The key's P2PKH address must hold
 enough confirmed satoshis to cover the challenge price plus a miner fee.
+
+Payment is always mainnet BSV, even when --host is a testnet node: tiers are
+account-wide, and the server never credits a testnet payment (the payee script
+is the same on both chains, so this mistake is easy to make). The funding key's
+mainnet address must hold the coins. Against a testnet host (--chain other
+than main, or a host named test.*) bb reads the funding UTXOs from a mainnet
+host, ` + defaultHost + ` unless --funding-host names another, and still
+submits the proof to --host.
 
 Without --tier the server picks the next tier above the key's current one.
 Use --dry-run to fetch and inspect the challenge without paying.
@@ -91,6 +100,9 @@ paying again, even after the challenge has expired.`,
 		}
 		if upgradeWait < 0 {
 			return errors.New("--wait must not be negative")
+		}
+		if upgradeTestnet {
+			return errTestnetPayment
 		}
 		c := client()
 		ctx := cmd.Context()
@@ -180,7 +192,11 @@ paying again, even after the challenge has expired.`,
 		if err != nil {
 			return err
 		}
-		wallet, err := x402.NewWallet(wif, !upgradeTestnet)
+		wallet, err := x402.NewWallet(wif)
+		if err != nil {
+			return err
+		}
+		funding, err := fundingClient(c)
 		if err != nil {
 			return err
 		}
@@ -190,9 +206,9 @@ paying again, even after the challenge has expired.`,
 			return errors.New("aborted")
 		}
 
-		tx, err := buildPayment(ctx, wallet, c, ch, upgradeFeeRate)
+		tx, err := buildPayment(ctx, wallet, funding, ch, upgradeFeeRate)
 		if err != nil {
-			return err
+			return fundingHint(err, funding, c)
 		}
 		fmt.Fprintf(errw, "built payment %s (%d bytes); submitting proof...\n", tx.TxID().String(), tx.Size())
 
@@ -543,6 +559,13 @@ func settleProof(ctx context.Context, c *api.Client, errw io.Writer, store *x402
 				// saved for a rerun to resume.
 				rejected++
 				pending = &pendingReply{RetryAfter: defaultPendingRetry, Message: apiErr.Message}
+			case isChallengeNotMainnet(apiErr):
+				// The server checks this before the expiry and before it
+				// broadcasts or records anything: this proof can never settle,
+				// so the settlement-window grace below does not apply. Keep the challenge recorded as paid so a
+				// re-served copy of it is never paid again.
+				closePending(errw, store, e, apiErr.Message)
+				return nil, upgradeError(apiErr, e)
 			case isChallengeNotFound(apiErr):
 				// The server has no such challenge for this key: nothing to
 				// record against it.
@@ -686,6 +709,14 @@ func proofCannotSettle(apiErr *api.Error) bool {
 		return true
 	}
 	return false
+}
+
+// isChallengeNotMainnet matches the server's 410 "challenge is not a mainnet
+// payment request": the challenge does not ask for mainnet BSV, so no payment
+// to it is ever credited. Unlike the "challenge expired" 410 it has no
+// late-settlement window.
+func isChallengeNotMainnet(apiErr *api.Error) bool {
+	return apiErr.Status == http.StatusGone && strings.Contains(apiErr.Message, "not a mainnet payment request")
 }
 
 func isChallengeNotFound(apiErr *api.Error) bool {
@@ -832,6 +863,10 @@ func upgradeError(apiErr *api.Error, e *x402.PendingUpgrade) error {
 		// several 409s AFTER broadcasting it.
 		return fmt.Errorf("upgrade refused: %s; %s", apiErr.Message, checkInputs)
 	case http.StatusGone:
+		if isChallengeNotMainnet(apiErr) {
+			return fmt.Errorf("upgrade refused: %s. Payment %s can never settle (only mainnet BSV buys a tier); rerun `bb key upgrade` for a fresh mainnet challenge. %s",
+				apiErr.Message, e.Txid, checkInputs)
+		}
 		return fmt.Errorf("challenge expired and its settlement window has closed (payment %s): if the network accepted the payment, ask the operator about a refund or a manual credit. Rerun `bb key upgrade` for a new challenge; %s", e.Txid, checkInputs)
 	case http.StatusUnprocessableEntity:
 		return fmt.Errorf("the server's broadcast of payment %s kept failing (%s): ARC rejected it or could not be reached, and it may still be accepted later. %s", e.Txid, apiErr.Message, checkInputs)
@@ -934,6 +969,52 @@ func offerUpgradeOn402(ctx context.Context, errw io.Writer, err error) {
 
 var errDeclined = errors.New("declined")
 
+var errTestnetPayment = errors.New("--testnet is not supported: x402 payments must be mainnet BSV on every node, testnet nodes included — tiers are account-wide and a testnet payment is never credited; fund the key's mainnet address instead")
+
+// servingTestnet reports whether host is a testnet node: --chain names a
+// network other than main, or the host is named test.*.
+func servingTestnet(host string) bool {
+	if flagChain != "main" {
+		return true
+	}
+	u, err := url.Parse(host)
+	return err == nil && strings.HasPrefix(strings.ToLower(u.Hostname()), "test.")
+}
+
+// fundingClient returns the client the funding UTXOs are read from. Payment is
+// always mainnet BSV, and a testnet node indexes no mainnet coins (it refuses a
+// mainnet address outright), so against a testnet host the UTXOs come from a
+// mainnet one: --funding-host, else the default host. The proof still goes to
+// the serving host. The funding client carries no API key: it only reads
+// public UTXOs, and the key must not travel to another host.
+func fundingClient(c *api.Client) (*api.Client, error) {
+	var h string
+	switch {
+	case upgradeFunding != "":
+		h = normalizeHost(upgradeFunding)
+	case servingTestnet(c.BaseURL):
+		h = defaultHost
+	default:
+		return c, nil
+	}
+	u, err := url.Parse(h)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("invalid --funding-host %q (want an http or https URL)", upgradeFunding)
+	}
+	return &api.Client{BaseURL: h, UserAgent: c.UserAgent, HTTP: c.HTTP}, nil
+}
+
+// fundingHint adds a pointer to --chain/--funding-host when the serving host
+// itself refused the funding address with a 400: a testnet node bb did not
+// recognize as one rejects a mainnet address.
+func fundingHint(err error, funding, serving *api.Client) error {
+	var apiErr *api.Error
+	if funding == serving && errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest {
+		return fmt.Errorf("%w (payment is mainnet BSV; if %s is a testnet node, pass --chain test or --funding-host with a mainnet host)", err, serving.BaseURL)
+	}
+	return err
+}
+
 // payChallenge settles an already-issued challenge with the funding key,
 // mirroring `bb key upgrade` minus the challenge fetch.
 func payChallenge(ctx context.Context, errw io.Writer, wif string, ch *x402.Challenge) error {
@@ -974,7 +1055,11 @@ func payChallenge(ctx context.Context, errw io.Writer, wif string, ch *x402.Chal
 	if err := ensureNotExpired(ch); err != nil {
 		return err
 	}
-	wallet, err := x402.NewWallet(wif, !upgradeTestnet)
+	wallet, err := x402.NewWallet(wif)
+	if err != nil {
+		return err
+	}
+	funding, err := fundingClient(c)
 	if err != nil {
 		return err
 	}
@@ -989,9 +1074,9 @@ func payChallenge(ctx context.Context, errw io.Writer, wif string, ch *x402.Chal
 	// the wait budget instead, each attempt by the client's own timeout.
 	buildCtx, cancel := context.WithTimeout(ctx, flagTimeout)
 	defer cancel()
-	tx, err := buildPayment(buildCtx, wallet, c, ch, upgradeFeeRate)
+	tx, err := buildPayment(buildCtx, wallet, funding, ch, upgradeFeeRate)
 	if err != nil {
-		return err
+		return fundingHint(err, funding, c)
 	}
 	e, err := savePending(store, fp, c.BaseURL, ch, tx.Bytes(), tx.TxID().String())
 	if err != nil {
@@ -1025,7 +1110,11 @@ func init() {
 	f.BoolVar(&upgradeYes, "yes", false, "skip the payment confirmation prompt")
 	f.BoolVar(&upgradeDryRun, "dry-run", false, "fetch and print the challenge without paying")
 	f.Uint64Var(&upgradeFeeRate, "fee-rate", 1, "miner fee rate in sat/kB")
-	f.BoolVar(&upgradeTestnet, "testnet", false, "derive the funding address for testnet")
+	f.StringVar(&upgradeFunding, "funding-host", "", "mainnet host to read the funding UTXOs from (default: --host, or "+defaultHost+" when --host is a testnet node)")
+	// --testnet once derived a testnet funding address. No node credits a
+	// testnet payment, so it is kept only to fail with that explanation.
+	f.BoolVar(&upgradeTestnet, "testnet", false, "unsupported: x402 payments must be mainnet BSV on every node")
+	_ = f.MarkHidden("testnet")
 	f.DurationVar(&upgradeWait, "wait", 10*time.Minute, "how long to keep resubmitting a payment the network has not accepted yet (separate from --timeout, which bounds each request)")
 	keyCmd.AddCommand(keyUsageCmd, keyUpgradeCmd)
 	rootCmd.AddCommand(keyCmd)

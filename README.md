@@ -164,6 +164,14 @@ payment flow:
    server broadcasts it** — `bb` never does, so nothing leaves your wallet if
    the upgrade is rejected.
 
+Payment is always mainnet BSV, even when `--host` is a testnet node: tiers are
+account-wide, and the server never credits a testnet payment (the payee script
+is the same on both chains, so this mistake is easy to make). The funding key's
+mainnet address must hold the coins. Against a testnet host (`--chain` other
+than `main`, or a host named `test.*`), `bb` reads the funding UTXOs from a
+mainnet host — `https://bananablocks.com`, or the one `--funding-host` names —
+and still submits the proof to `--host`.
+
 The funding key is a WIF private key. Prefer `--wif-file`, which keeps the key
 out of shell history and process environments:
 
@@ -226,8 +234,10 @@ resubmitted up to three times and then kept saved for a rerun, since it is not
 always final; so is a 409 "key is already on a tier at or above this
 challenge", which a later resubmit can reconcile. When the server says the
 proof can never settle (409 payment request closed / payment already refused,
-400/402, or a 410 once the day after the challenge's expiry has passed — an
-earlier 410 keeps the proof, since a late-accepted payment still settles),
+400/402, a 410 "challenge is not a mainnet payment request" (it never
+settles), or a 410 "challenge expired" once the day after the challenge's
+expiry has passed — an earlier expired-410 keeps the proof, since a
+late-accepted payment still settles),
 `bb` stops resubmitting it and
 marks it **closed**: it no longer blocks new upgrades, but its challenge stays
 recorded as paid until a week after the challenge expires, so if the server re-serves that same open

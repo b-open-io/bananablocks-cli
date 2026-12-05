@@ -16,7 +16,10 @@ package spv
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -58,12 +61,6 @@ type blockInfo struct {
 	Hash       string `json:"hash"`
 	Height     int    `json:"height"`
 	MerkleRoot string `json:"merkle_root"`
-}
-
-// txInfo is the slice of the tx JSON we need.
-type txInfo struct {
-	BlockHash   string `json:"block_hash"`
-	BlockHeight int    `json:"block_height"`
 }
 
 // ComputeTSCRoot folds the TSC node path over the txid and returns the merkle
@@ -122,21 +119,28 @@ func VerifyTSC(ctx context.Context, c *api.Client, v RootVerifier, txid string, 
 	// right height. The height comes from the (untrusted) API, but confirming
 	// (root, height) against the verifier still catches a lie: a wrong height or
 	// a fabricated root both fail confirmation.
-	var tx txInfo
-	if err := c.GetJSON(ctx, "/api/v1/tx/"+url.PathEscape(txid), nil, &tx); err != nil {
-		return nil, fmt.Errorf("fetching tx for header cross-check: %w", err)
+	//
+	// The block is found through the proof route, not the decoded-tx JSON: the
+	// proof route has no size gate (the decoded view answers 413 for giant
+	// transactions), and the JSON omits block_hash both for an unmined tx and
+	// when the server could not read the block placement (confirmation_unknown,
+	// a retryable state), which made the two indistinguishable.
+	blockHash, err := proofBlockHash(ctx, c, txid, p)
+	if err != nil {
+		return nil, err
 	}
-	if tx.BlockHash == "" {
-		return nil, fmt.Errorf("transaction is not mined; nothing to verify against")
+	var blk blockInfo
+	if err := c.GetJSON(ctx, "/api/v1/block/"+url.PathEscape(blockHash), nil, &blk); err != nil {
+		return nil, fmt.Errorf("resolving block %s: %w", blockHash, err)
 	}
-	height := tx.BlockHeight
-	if height == 0 {
-		// Some responses carry only the block hash; resolve its height.
-		var blk blockInfo
-		if err := c.GetJSON(ctx, "/api/v1/block/"+url.PathEscape(tx.BlockHash), nil, &blk); err != nil {
-			return nil, fmt.Errorf("resolving block height: %w", err)
-		}
-		height = blk.Height
+	if blk.Hash != "" && !strings.EqualFold(blk.Hash, blockHash) {
+		return nil, fmt.Errorf("the server answered block %s for block hash %s", blk.Hash, blockHash)
+	}
+	height := blk.Height
+	// The verifier takes a uint32 height: an out-of-range one would wrap and
+	// confirm at a different height than the one reported.
+	if height < 0 || int64(height) > math.MaxUint32 {
+		return nil, fmt.Errorf("the server reported an out-of-range block height %d", height)
 	}
 	confs, err := v.ConfirmRoots(ctx, []RootAtHeight{{Root: root, Height: uint32(height)}})
 	if err != nil {
@@ -146,15 +150,39 @@ func VerifyTSC(ctx context.Context, c *api.Client, v RootVerifier, txid string, 
 		return nil, fmt.Errorf("verifier returned no confirmation for the proof")
 	}
 	cr := confs[0]
-	res.BlockHeight = int(height)
+	res.BlockHeight = int(cr.Height)
 	res.BlockHash = cr.BlockHash
 	if res.BlockHash == "" {
-		res.BlockHash = tx.BlockHash
+		res.BlockHash = blockHash
 	}
 	res.HeaderRoot = cr.HeaderRoot
 	res.Valid = cr.State == ConfConfirmed
 	res.State = cr.State
 	return res, nil
+}
+
+// proofBlockHash fetches the transaction's proof with targetType=hash, whose
+// target is the hash of the block the proof is for. A 404 is an unmined
+// transaction (or one with no proof); any other failure is passed on, so a
+// retryable 503 is not reported as "not mined". The path must match p's, or
+// the two fetches straddled a reorg and the block would not be p's.
+func proofBlockHash(ctx context.Context, c *api.Client, txid string, p *TSCProof) (string, error) {
+	var hp TSCProof
+	err := c.GetJSON(ctx, "/api/v1/tx/"+url.PathEscape(txid)+"/proof", url.Values{"targetType": {"hash"}}, &hp)
+	var apiErr *api.Error
+	switch {
+	case errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound:
+		return "", fmt.Errorf("transaction is not mined; nothing to verify against (%v)", err)
+	case err != nil:
+		return "", fmt.Errorf("fetching the proof's block hash for the header cross-check: %w", err)
+	case hp.Target == "":
+		return "", fmt.Errorf("transaction is not mined; nothing to verify against (the proof names no block)")
+	case hp.TargetType != "" && hp.TargetType != "hash":
+		return "", fmt.Errorf("asked for the proof's block hash but its target is a %s", hp.TargetType)
+	case hp.Index != p.Index || !slices.Equal(hp.Nodes, p.Nodes):
+		return "", fmt.Errorf("the merkle proof changed between fetches (a reorg?); retry")
+	}
+	return hp.Target, nil
 }
 
 // VerifyBEEF parses BEEF bytes and verifies every BUMP's computed merkle root

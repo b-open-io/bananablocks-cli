@@ -1,9 +1,17 @@
 package cmd
 
 import (
+	"bytes"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/b-open-io/bananablocks-cli/internal/api"
 	"github.com/b-open-io/bananablocks-cli/internal/spv"
 )
 
@@ -86,4 +94,126 @@ func TestVerifyRejectedWithHex(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "--verify cannot be combined with --hex") {
 		t.Fatalf("want hex+verify rejection, got %v", err)
 	}
+}
+
+// slowBinServer answers /bin with its headers at once and then trickles body
+// out over roughly 3x timeout, so a whole-request timeout would cut it off.
+func slowBinServer(t *testing.T, body []byte, timeout time.Duration) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/bin") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		fl.Flush()
+		const chunks = 6
+		step := (len(body) + chunks - 1) / chunks
+		for i := 0; i < len(body); i += step {
+			time.Sleep(timeout / 2)
+			w.Write(body[i:min(i+step, len(body))])
+			fl.Flush()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A paid oversized raw download can take longer than --timeout; --bin must
+// stream it, letting --timeout bound only the wait for response headers.
+func TestTxBinStreamsPastTimeout(t *testing.T) {
+	txid := strings.Repeat("ab", 32)
+	body := bytes.Repeat([]byte{0x01, 0x02, 0xfe, 0xff}, 4096)
+	const timeout = 150 * time.Millisecond
+
+	t.Run("to file", func(t *testing.T) {
+		srv := slowBinServer(t, body, timeout)
+		out := filepath.Join(t.TempDir(), "tx.bin")
+		if _, errOut, err := runBB(t, srv.URL, "--timeout", timeout.String(), "tx", txid, "--bin", "-o", out); err != nil {
+			t.Fatalf("%v (stderr %q)", err, errOut)
+		}
+		got, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, body) {
+			t.Fatalf("file has %d bytes, want the %d served", len(got), len(body))
+		}
+	})
+	t.Run("to stdout as hex", func(t *testing.T) {
+		srv := slowBinServer(t, body, timeout)
+		stdout, errOut, err := runBB(t, srv.URL, "--timeout", timeout.String(), "tx", txid, "--bin")
+		if err != nil {
+			t.Fatalf("%v (stderr %q)", err, errOut)
+		}
+		if want := hex.EncodeToString(body) + "\n"; stdout != want {
+			t.Fatalf("stdout is %d chars, want %d (hex plus newline)", len(stdout), len(want))
+		}
+	})
+}
+
+func TestBinErrHint(t *testing.T) {
+	busy := &api.Error{Status: http.StatusTooManyRequests, Message: "busy", Header: http.Header{"Retry-After": {"30"}}}
+	if got := binErrHint(busy).Error(); !strings.Contains(got, "retry in 30s") {
+		t.Fatalf("429 hint = %q", got)
+	}
+	tooLarge := &api.Error{Status: http.StatusRequestEntityTooLarge, Message: "too large"}
+	if got := binErrHint(tooLarge).Error(); !strings.Contains(got, "pro/enterprise") {
+		t.Fatalf("413 hint = %q", got)
+	}
+	plain := &api.Error{Status: http.StatusNotFound, Message: "nope"}
+	if got := binErrHint(plain); got != error(plain) {
+		t.Fatalf("404 changed: %v", got)
+	}
+}
+
+// The server never serves /bin past 256 MiB, so an over-long (here chunked,
+// no Content-Length) body is a hostile or broken host: --bin must fail, and a
+// failed -o download must leave the existing destination untouched.
+func TestTxBinCapsBody(t *testing.T) {
+	old := binMaxBytes
+	binMaxBytes = 1024
+	t.Cleanup(func() { binMaxBytes = old })
+	txid := strings.Repeat("ab", 32)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		fl := w.(http.Flusher)
+		for i := 0; i < 5; i++ { // 1025 bytes in flushed chunks
+			w.Write(bytes.Repeat([]byte{0x01}, 205))
+			fl.Flush()
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Run("to file", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "tx.bin")
+		if err := os.WriteFile(out, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := runBB(t, srv.URL, "tx", txid, "--bin", "-o", out)
+		if err == nil || !strings.Contains(err.Error(), "exceeds 1024 bytes") {
+			t.Fatalf("err = %v", err)
+		}
+		if got, _ := os.ReadFile(out); string(got) != "keep" {
+			t.Fatalf("destination changed to %d bytes", len(got))
+		}
+	})
+	t.Run("to stdout", func(t *testing.T) {
+		_, _, err := runBB(t, srv.URL, "tx", txid, "--bin")
+		if err == nil || !strings.Contains(err.Error(), "exceeds 1024 bytes") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("exactly the cap is fine", func(t *testing.T) {
+		binMaxBytes = 1025
+		out := filepath.Join(t.TempDir(), "tx.bin")
+		if _, _, err := runBB(t, srv.URL, "tx", txid, "--bin", "-o", out); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(out); len(got) != 1025 {
+			t.Fatalf("wrote %d bytes, want 1025", len(got))
+		}
+	})
 }

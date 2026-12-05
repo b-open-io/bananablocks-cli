@@ -6,8 +6,12 @@ verification (BEEF and TSC), transaction broadcast, live event streaming over
 WebSocket, and **x402 pay-to-upgrade** — buying API rate-limit tiers with an
 on-chain BSV payment, straight from the terminal.
 
-Because BananaBlocks also exposes a WhatsonChain-compatible surface, most
-commands work against any compatible host via `--host`.
+`--host` selects which BananaBlocks deployment to talk to (e.g. a testnet
+node or a self-hosted instance). Commands use BananaBlocks' native
+`/api/v1/...` routes, and `bb broadcast` uses its WhatsonChain-compatible
+mount (`/api/v1/bsv/<chain>/tx/broadcast`), so `bb` does not work against
+WhatsonChain itself or other WoC-compatible providers. `bb get <path>` can
+fetch any `/api/v1/...` path on the host.
 
 ## Install
 

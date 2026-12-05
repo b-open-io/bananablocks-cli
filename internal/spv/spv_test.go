@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -263,5 +266,181 @@ func TestVerifyTSCRejectsNonRootTarget(t *testing.T) {
 	_, err := VerifyTSC(context.Background(), nil, nil, strings.Repeat("ab", 32), &TSCProof{TargetType: "hash", Target: "00"})
 	if err == nil || !strings.Contains(err.Error(), "not a merkle root") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// tscServer fakes the routes VerifyTSC's block lookup may touch for a
+// single-transaction block (txid == merkle root, empty path). txRoute answers
+// /api/v1/tx/<txid>; hashProof, when false, makes the hash-target proof 404.
+func tscServer(t *testing.T, txid, blockHash string, hashProof bool, txRoute http.HandlerFunc) *api.Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/tx/" + txid:
+			txRoute(w, r)
+		case "/api/v1/tx/" + txid + "/proof":
+			if !hashProof {
+				w.WriteHeader(http.StatusNotFound)
+				io.WriteString(w, `{"error":"Transaction not confirmed"}`)
+				return
+			}
+			if r.URL.Query().Get("targetType") != "hash" {
+				t.Errorf("proof fetched with %q, want targetType=hash", r.URL.RawQuery)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"index": 0, "txOrId": txid, "targetType": "hash", "target": blockHash, "nodes": []string{}})
+		case "/api/v1/block/" + blockHash:
+			json.NewEncoder(w).Encode(map[string]any{"hash": blockHash, "height": 814435, "merkle_root": txid})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return &api.Client{BaseURL: srv.URL, HTTP: srv.Client()}
+}
+
+// recordingVerifier confirms every root and records the heights it was asked.
+type recordingVerifier struct{ heights []uint32 }
+
+func (v *recordingVerifier) ConfirmRoots(_ context.Context, roots []RootAtHeight) ([]ConfirmedRoot, error) {
+	out := make([]ConfirmedRoot, len(roots))
+	for i, r := range roots {
+		v.heights = append(v.heights, r.Height)
+		out[i] = ConfirmedRoot{RootAtHeight: r, HeaderRoot: r.Root, State: ConfConfirmed}
+	}
+	return out, nil
+}
+
+// VerifyTSC finds the block through the proof route, so neither a decoded-tx
+// JSON that could not read the block placement (confirmation_unknown) nor one
+// refused for size (413) stops a mined transaction from verifying, and an
+// unmined one still reports "not mined".
+func TestVerifyTSCBlockLookup(t *testing.T) {
+	txid := "0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098"
+	blockHash := strings.Repeat("00", 4) + strings.Repeat("ab", 28)
+	proof := &TSCProof{Index: 0, TxOrID: txid, Target: txid, Nodes: []string{}}
+
+	cases := []struct {
+		name      string
+		hashProof bool
+		txRoute   http.HandlerFunc
+		wantErr   string
+	}{
+		{"confirmation_unknown", true, func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, `{"txid":"`+txid+`","confirmed":false,"confirmation_unknown":true,"partial":true}`)
+		}, ""},
+		{"decoded view 413", true, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			io.WriteString(w, `{"error":"transaction too large","summary":{"txid":"`+txid+`","confirmed":true,"block_hash":"`+blockHash+`","block_height":814435}}`)
+		}, ""},
+		{"not mined", false, func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, `{"txid":"`+txid+`","confirmed":false}`)
+		}, "not mined"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tscServer(t, txid, blockHash, tc.hashProof, tc.txRoute)
+			v := &recordingVerifier{}
+			res, err := VerifyTSC(context.Background(), c, v, txid, proof)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.State != ConfConfirmed || res.BlockHeight != 814435 || len(v.heights) != 1 || v.heights[0] != 814435 {
+				t.Fatalf("result %+v, verifier heights %v", res, v.heights)
+			}
+		})
+	}
+}
+
+// A hash-target proof whose path differs from the merkleRoot one was fetched
+// across a reorg: its block is not the proof's, so VerifyTSC refuses.
+func TestVerifyTSCProofChangedBetweenFetches(t *testing.T) {
+	txid := "0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098"
+	c := tscServer(t, txid, strings.Repeat("cd", 32), true, nil)
+	proof := &TSCProof{Index: 0, Target: "", Nodes: []string{"*"}}
+	_, err := VerifyTSC(context.Background(), c, &recordingVerifier{}, txid, proof)
+	if err == nil || !strings.Contains(err.Error(), "changed between fetches") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// tscRoutes serves a fixed handler per path (anything else 404s), for the
+// error arms of VerifyTSC's block lookup.
+func tscRoutes(t *testing.T, routes map[string]http.HandlerFunc) *api.Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if h, ok := routes[r.URL.Path]; ok {
+			h(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return &api.Client{BaseURL: srv.URL, HTTP: srv.Client()}
+}
+
+func TestVerifyTSCBlockLookupErrors(t *testing.T) {
+	txid := "0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098"
+	blockHash := strings.Repeat("00", 4) + strings.Repeat("ab", 28)
+	proof := &TSCProof{Index: 0, TxOrID: txid, Target: txid, Nodes: []string{}}
+	proofRoute := "/api/v1/tx/" + txid + "/proof"
+	blockRoute := "/api/v1/block/" + blockHash
+	hashProof := func(targetType string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"index": 0, "txOrId": txid, "targetType": targetType, "target": blockHash, "nodes": []string{}})
+		}
+	}
+	block := func(hash string, height int64) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"hash": hash, "height": height, "merkle_root": txid})
+		}
+	}
+
+	t.Run("retryable 503 is not 'not mined'", func(t *testing.T) {
+		c := tscRoutes(t, map[string]http.HandlerFunc{proofRoute: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, `{"error":"Transaction index temporarily unavailable"}`)
+		}})
+		_, err := VerifyTSC(context.Background(), c, &recordingVerifier{}, txid, proof)
+		var apiErr *api.Error
+		if err == nil || strings.Contains(err.Error(), "not mined") || !errors.As(err, &apiErr) || apiErr.Status != http.StatusServiceUnavailable {
+			t.Fatalf("err = %v, want the 503 passed on", err)
+		}
+	})
+	t.Run("hash-target proof answers a merkleRoot target", func(t *testing.T) {
+		c := tscRoutes(t, map[string]http.HandlerFunc{proofRoute: hashProof("merkleRoot"), blockRoute: block(blockHash, 814435)})
+		_, err := VerifyTSC(context.Background(), c, &recordingVerifier{}, txid, proof)
+		if err == nil || !strings.Contains(err.Error(), "its target is a merkleRoot") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("block route answers a different hash", func(t *testing.T) {
+		other := strings.Repeat("cd", 32)
+		c := tscRoutes(t, map[string]http.HandlerFunc{proofRoute: hashProof("hash"), blockRoute: block(other, 814435)})
+		_, err := VerifyTSC(context.Background(), c, &recordingVerifier{}, txid, proof)
+		if err == nil || !strings.Contains(err.Error(), "the server answered block "+other) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	for _, h := range []int64{4294967296 + 170, -1} {
+		t.Run(fmt.Sprintf("out-of-range height %d", h), func(t *testing.T) {
+			c := tscRoutes(t, map[string]http.HandlerFunc{proofRoute: hashProof("hash"), blockRoute: block(blockHash, h)})
+			v := &recordingVerifier{}
+			_, err := VerifyTSC(context.Background(), c, v, txid, proof)
+			if err == nil || !strings.Contains(err.Error(), "out-of-range block height") {
+				t.Fatalf("err = %v", err)
+			}
+			if len(v.heights) != 0 {
+				t.Fatalf("verifier was asked heights %v", v.heights)
+			}
+		})
 	}
 }

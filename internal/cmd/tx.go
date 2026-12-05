@@ -2,12 +2,15 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/b-open-io/bananablocks-cli/internal/api"
@@ -109,12 +112,28 @@ transaction's BEEF and verifies every BUMP in it.`,
 
 		case txBin:
 			// The raw bytes, served without decoding: the cheapest way to
-			// fetch a transaction too large for the decoded JSON view.
-			raw, _, err := c.Bytes(ctx, base+"/bin", nil)
+			// fetch a transaction too large for the decoded JSON view. A paid
+			// download can run to 256 MiB, so the body is streamed to its sink
+			// rather than buffered, and streamClient lets --timeout bound only
+			// the wait for response headers, not the whole transfer.
+			body, _, err := streamClient().Stream(ctx, base+"/bin", nil)
 			if err != nil {
+				return binErrHint(err)
+			}
+			defer body.Close()
+			// The server never serves more than 256 MiB here, so a longer
+			// body is a hostile or broken host: cap it with an error (not a
+			// silent EOF) so -o never renames a truncated file into place.
+			capped := &cappedReader{r: body, max: binMaxBytes}
+			if txOutFile != "" && txOutFile != "-" {
+				return saveStream(cmd, capped, txOutFile, "")
+			}
+			enc := hex.NewEncoder(cmd.OutOrStdout())
+			if _, err := io.Copy(enc, capped); err != nil {
 				return err
 			}
-			return writePayload(cmd, raw, false)
+			_, err = fmt.Fprintln(cmd.OutOrStdout())
+			return err
 
 		case txBeef:
 			raw, hdr, err := c.Bytes(ctx, base+"/beef", nil)
@@ -186,7 +205,9 @@ transaction's BEEF and verifies every BUMP in it.`,
 
 // tooLargeHint points a 413 for the decoded view at the raw download. The
 // server answers 413 for transactions with more than 300,000 inputs plus
-// outputs (with a summary) and for any over 64 MiB (which no route serves).
+// outputs (with a summary) and for any over 64 MiB, except that
+// /tx/{txid}/bin streams up to 256 MiB to a pro/enterprise key or paid
+// session (OPL-6841).
 func tooLargeHint(err error, txid string) error {
 	var apiErr *api.Error
 	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusRequestEntityTooLarge {
@@ -196,9 +217,63 @@ func tooLargeHint(err error, txid string) error {
 		Summary json.RawMessage `json:"summary"`
 	}
 	if json.Unmarshal(apiErr.Body, &body) == nil && len(body.Summary) > 0 && string(body.Summary) != "null" {
-		return fmt.Errorf("%w\nsummary: %s\nthe transaction is too large to decode; fetch its raw bytes with: bb tx %s --bin -o tx.bin", err, body.Summary, txid)
+		return fmt.Errorf("%w\nsummary: %s\nthe transaction is too large to decode; fetch its raw bytes with: bb tx %s --bin -o tx.bin (%s)", err, body.Summary, txid, paidRawNote)
 	}
 	return err
+}
+
+// paidRawNote is the plan requirement for a raw download past the ordinary
+// read ceiling.
+const paidRawNote = "a raw download over 64 MiB needs a pro/enterprise API key or a paid session"
+
+// binErrHint explains the --bin answers that carry advice: a 413 (over the
+// ordinary 64 MiB ceiling without a paid plan, or past the 256 MiB paid
+// ceiling, or not yet in a block) and the retryable 429/503 the paid
+// download lane answers with a Retry-After.
+func binErrHint(err error) error {
+	var apiErr *api.Error
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+	switch apiErr.Status {
+	case http.StatusRequestEntityTooLarge:
+		return fmt.Errorf("%w\n%s (paid downloads stream up to 256 MiB of a mined transaction)", err, paidRawNote)
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		if secs, aerr := strconv.Atoi(strings.TrimSpace(apiErr.Header.Get("Retry-After"))); aerr == nil && secs > 0 {
+			return fmt.Errorf("%w (retry in %ds)", err, secs)
+		}
+	}
+	return err
+}
+
+// binMaxBytes is the most `tx --bin` will read: the server's 256 MiB paid
+// ceiling for /tx/{txid}/bin (OPL-6841). A var only so tests can shrink it.
+var binMaxBytes int64 = 256 << 20
+
+// cappedReader passes through at most max bytes and fails the read that
+// would go past them, so an endless or oversized body is an error rather than
+// a silently truncated success.
+type cappedReader struct {
+	r   io.Reader
+	max int64
+	n   int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.n > c.max {
+		return 0, fmt.Errorf("response exceeds %d bytes", c.max)
+	}
+	// Allow one byte past the cap so an over-long body is detected even when
+	// the cap falls exactly on a read boundary.
+	if room := c.max + 1 - c.n; int64(len(p)) > room {
+		p = p[:room]
+	}
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	if c.n > c.max {
+		return 0, fmt.Errorf("response exceeds %d bytes", c.max)
+	}
+	return n, err
 }
 
 // writePayload writes raw to --output when set; otherwise to stdout, hex-

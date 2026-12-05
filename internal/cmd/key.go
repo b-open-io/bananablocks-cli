@@ -208,7 +208,7 @@ paying again, even after the challenge has expired.`,
 
 		tx, err := buildPayment(ctx, wallet, funding, ch, upgradeFeeRate)
 		if err != nil {
-			return fundingHint(err, funding, c)
+			return fundingHint(err, funding, c, false)
 		}
 		fmt.Fprintf(errw, "built payment %s (%d bytes); submitting proof...\n", tx.TxID().String(), tx.Size())
 
@@ -1006,11 +1006,18 @@ func fundingClient(c *api.Client) (*api.Client, error) {
 
 // fundingHint adds a pointer to --chain/--funding-host when the serving host
 // itself refused the funding address with a 400: a testnet node bb did not
-// recognize as one rejects a mainnet address.
-func fundingHint(err error, funding, serving *api.Client) error {
+// recognize as one rejects a mainnet address. --funding-host is registered on
+// `bb key upgrade` only, so the inline path (inline=true, reached from any
+// command's 402) names that command rather than a flag the user's own command
+// would reject; --chain is a root flag and works on both.
+func fundingHint(err error, funding, serving *api.Client, inline bool) error {
 	var apiErr *api.Error
 	if funding == serving && errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest {
-		return fmt.Errorf("%w (payment is mainnet BSV; if %s is a testnet node, pass --chain test or --funding-host with a mainnet host)", err, serving.BaseURL)
+		alt := "--funding-host with a mainnet host"
+		if inline {
+			alt = "run `bb key upgrade --funding-host <mainnet host>` instead"
+		}
+		return fmt.Errorf("%w (payment is mainnet BSV; if %s is a testnet node, pass --chain test, or %s)", err, serving.BaseURL, alt)
 	}
 	return err
 }
@@ -1076,7 +1083,7 @@ func payChallenge(ctx context.Context, errw io.Writer, wif string, ch *x402.Chal
 	defer cancel()
 	tx, err := buildPayment(buildCtx, wallet, funding, ch, upgradeFeeRate)
 	if err != nil {
-		return fundingHint(err, funding, c)
+		return fundingHint(err, funding, c, true)
 	}
 	e, err := savePending(store, fp, c.BaseURL, ch, tx.Bytes(), tx.TxID().String())
 	if err != nil {
